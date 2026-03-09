@@ -1,5 +1,5 @@
 """
-Extract tables from Statistisches Jahrbuch Wiesbaden 2024.
+Extract tables from Statistisches Jahrbuch Wiesbaden — Ortsbezirke chapter.
 
 Strategy:
 - Pages with time-series tables have year column headers (2024, 2023, ...)
@@ -14,7 +14,7 @@ import requests
 import pdfplumber
 import pandas as pd
 
-PDF_URL = "https://www.wiesbaden.de/medien/downloads/leben-in-wiesbaden/amt-12/020-Statistisches-Jahrbuch-Gesamtausgabe-2024.pdf"
+PDF_URL = "https://www.wiesbaden.de/medien/downloads/leben-in-wiesbaden/amt-12/12_Ortsbezirke_Auszug_Statistisches_Jahrbuch-V1.pdf"
 
 cwd = Path(__file__).parent
 tmp_dir = cwd / "tmp"
@@ -22,7 +22,7 @@ out_dir = cwd / "output" / "tables"
 tmp_dir.mkdir(exist_ok=True, parents=True)
 out_dir.mkdir(exist_ok=True, parents=True)
 
-pdf_path = tmp_dir / "jahrbuch.pdf"
+pdf_path = tmp_dir / "ortsbezirke.pdf"
 
 # Download PDF if not already present
 if not pdf_path.exists():
@@ -34,9 +34,18 @@ if not pdf_path.exists():
 else:
     print(f"Using cached PDF at {pdf_path}")
 
-YEAR_PAT = re.compile(r"^(20\d\d)$")  # Only 2000-2099 years as column headers
+YEAR_PAT = re.compile(r"^(20\d\d)$")        # 2000-2099 column headers
+FOOTNOTE_ROW_PAT = re.compile(r"^\d+\)$")  # standalone "1)", "2)" etc.
+ORPHAN_NUM_PAT = re.compile(r"^\d{1,3}$")  # bare page numbers like "8", "72"
+DATE_PREFIX_PAT = re.compile(r"^\d{1,2}\.\d{2}\.$")  # "31.12.", "30.09." etc.
 
-# Row-level footer patterns to drop after table is built
+# Words that indicate a label continues on the next line
+CONTINUATION_ENDINGS = frozenset(
+    "für und oder mit von nach zu der die das des dem den"
+    " sowie ab bis je".split()
+)
+
+# Row-level patterns to drop
 FOOTER_ROW_PATTERNS = [
     "Statistisches Jahrbuch",
     "Amt für Statistik",
@@ -44,18 +53,91 @@ FOOTER_ROW_PATTERNS = [
     "Copyright",
     "Wiesbaden 2025",
 ]
+SOURCE_ROW_PATTERNS = [
+    "Quelle:", "Quellen:", "Quelle ", "Quellen ",
+    "Gliederung nach", "Zum Beispiel",
+]
 
 
-def is_footer_row(merkmal: str) -> bool:
-    return any(p in merkmal for p in FOOTER_ROW_PATTERNS)
+def is_noise_row(text: str) -> bool:
+    return any(p in text for p in FOOTER_ROW_PATTERNS + SOURCE_ROW_PATTERNS)
 
 
-def extract_year_table(page) -> pd.DataFrame | None:
+def clean_table(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Post-process a raw extracted DataFrame:
+    - Merge footnote-marker rows (standalone "1)", "2)") into the next row's label
+    - Merge label-continuation rows (ending with connector word) into the next row's label
+    - Drop orphan page numbers, footer rows, and source-citation rows
+    """
+    data_cols = [c for c in df.columns if c != "Merkmal"]
+
+    def has_data(row: dict) -> bool:
+        return any(str(row.get(c, "")).strip() for c in data_cols)
+
+    rows = [dict(r) for _, r in df.iterrows()]
+
+    # Pass 1: footnote markers → append to NEXT row's Merkmal
+    i = 0
+    while i < len(rows):
+        m = str(rows[i]["Merkmal"]).strip()
+        if FOOTNOTE_ROW_PAT.match(m) and not has_data(rows[i]) and i + 1 < len(rows):
+            next_m = str(rows[i + 1]["Merkmal"]).strip()
+            rows[i + 1]["Merkmal"] = f"{next_m} {m}".strip()
+            rows.pop(i)
+        else:
+            i += 1
+
+    # Pass 2: label lines ending with a connector word → merge into next row
+    i = 0
+    while i < len(rows):
+        m = str(rows[i]["Merkmal"]).strip()
+        last_word = m.rstrip(",").split()[-1].lower() if m.split() else ""
+        if not has_data(rows[i]) and m and last_word in CONTINUATION_ENDINGS and i + 1 < len(rows):
+            next_m = str(rows[i + 1]["Merkmal"]).strip()
+            rows[i + 1]["Merkmal"] = f"{m} {next_m}".strip()
+            rows.pop(i)
+        else:
+            i += 1
+
+    # Pass 3: drop orphan numbers and noise rows
+    result = []
+    for row in rows:
+        m = str(row["Merkmal"]).strip()
+        combined = " ".join(str(v) for v in row.values())
+        if ORPHAN_NUM_PAT.match(m) and not has_data(row):
+            continue
+        if is_noise_row(combined):
+            continue
+        result.append(row)
+
+    if not result:
+        return pd.DataFrame(columns=df.columns)
+    return pd.DataFrame(result, columns=df.columns).reset_index(drop=True)
+
+
+def slugify(text: str) -> str:
+    """Convert a title string to a safe filename slug."""
+    # Normalize German characters
+    text = text.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+    text = text.replace("Ä", "Ae").replace("Ö", "Oe").replace("Ü", "Ue")
+    text = text.replace("ß", "ss")
+    # Replace separators and spaces with underscores
+    text = re.sub(r"[\s/\\]+", "_", text)
+    # Keep only safe characters
+    text = re.sub(r"[^\w\-]", "", text)
+    # Collapse repeated underscores/hyphens and strip edges
+    text = re.sub(r"[_\-]{2,}", "_", text).strip("_-")
+    return text[:80]  # cap length
+
+
+def extract_year_table(page) -> tuple[pd.DataFrame, str] | None:
     """
     Extract a time-series table from a page.
 
     Finds the year column headers, determines column boundaries by x-coordinate,
     then assigns each word to a column and groups by row (y-position).
+    Returns (DataFrame, title_slug) or None.
     """
     words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
     if not words:
@@ -67,9 +149,8 @@ def extract_year_table(page) -> pd.DataFrame | None:
         return None
 
     # The header years should all be at roughly the same y position
-    # Use the most common y-band
-    year_tops = sorted(set(round(w["top"]) for w in year_words))
     # Pick the band with the most years
+    year_tops = sorted(set(round(w["top"]) for w in year_words))
     best_top = max(year_tops, key=lambda t: sum(1 for w in year_words if abs(round(w["top"]) - t) < 5))
     header_years = [w for w in year_words if abs(w["top"] - best_top) < 5]
     header_years.sort(key=lambda w: w["x0"])
@@ -77,9 +158,46 @@ def extract_year_table(page) -> pd.DataFrame | None:
     if len(header_years) < 2:
         return None
 
+    # Require at least 3 consecutive years (avoids false positives from historical years in text)
+    year_ints = sorted(int(w["text"]) for w in header_years)
+    if len(year_ints) < 3 or year_ints[-1] - year_ints[0] != len(year_ints) - 1:
+        return None
+
+    header_top = min(w["top"] for w in header_years)
     header_bottom = max(w["bottom"] for w in header_years)
-    year_labels = [w["text"] for w in header_years]
     year_centers = [(w["x0"] + w["x1"]) / 2 for w in header_years]
+
+    # Extract table title: lines between page header zone (y>40) and year-header area
+    # Restrict to the label column area (left of where year columns start)
+    title_x_limit = year_centers[0] - 20 if year_centers else float("inf")
+    title_words = [
+        w for w in words
+        if 40 < w["top"] < header_top - 5
+        and w["x0"] < title_x_limit
+    ]
+    if title_words:
+        # Group by y-band, pick the band with the most words (the title line)
+        y_bands: dict[int, list[str]] = defaultdict(list)
+        for w in title_words:
+            y_bands[round(w["top"] / 3) * 3].append(w["text"])
+        title_band = max(y_bands, key=lambda k: len(y_bands[k]))
+        title = " ".join(y_bands[title_band])
+    else:
+        title = ""
+
+    # Look for date-prefix row directly above year headers (e.g. "31.12.", "30.09.")
+    prefix_words = [
+        w for w in words
+        if header_top - 25 < w["top"] < header_top - 2
+        and DATE_PREFIX_PAT.match(w["text"])
+    ]
+    if prefix_words:
+        # Use the most common prefix (or the one closest to year centers)
+        prefix_texts = [w["text"] for w in prefix_words]
+        prefix = max(set(prefix_texts), key=prefix_texts.count)
+        year_labels = [f"{prefix} {w['text']}" for w in header_years]
+    else:
+        year_labels = [w["text"] for w in header_years]
 
     # Build column boundaries:
     # - Label column: 0 → midpoint before first year
@@ -94,16 +212,8 @@ def extract_year_table(page) -> pd.DataFrame | None:
     col_names = ["Merkmal"] + year_labels
     n_cols = len(col_names)
 
-    # Require at least 3 consecutive years (avoids false positives from historical years in text)
-    year_ints = sorted(int(w["text"]) for w in header_years)
-    if len(year_ints) < 3 or year_ints[-1] - year_ints[0] != len(year_ints) - 1:
-        return None
-
     # Collect data words (below header)
-    data_words = [
-        w for w in words
-        if w["top"] > header_bottom
-    ]
+    data_words = [w for w in words if w["top"] > header_bottom]
     if not data_words:
         return None
 
@@ -139,13 +249,15 @@ def extract_year_table(page) -> pd.DataFrame | None:
 
     # Drop entirely empty rows
     df = df[~df.apply(lambda r: all(v == "" for v in r), axis=1)]
-    # Drop footer rows — check full row text since footer text may span cells
-    def _is_footer_row(row: pd.Series) -> bool:
-        combined = " ".join(str(v) for v in row)
-        return is_footer_row(combined)
-    df = df[~df.apply(_is_footer_row, axis=1)].reset_index(drop=True)
+    # Drop noise rows (footers, source citations)
+    df = df[~df.apply(lambda r: is_noise_row(" ".join(str(v) for v in r)), axis=1)]
+    df = df.reset_index(drop=True)
 
-    return df if len(df) >= 2 else None
+    df = clean_table(df)
+
+    if len(df) < 2:
+        return None
+    return df, slugify(title)
 
 
 # ── Main extraction loop ──────────────────────────────────────────────────────
@@ -157,13 +269,16 @@ with pdfplumber.open(pdf_path) as pdf:
     print(f"PDF has {total_pages} pages. Extracting tables...")
 
     for page_num, page in enumerate(pdf.pages, start=1):
-        df = extract_year_table(page)
-        if df is None:
+        result = extract_year_table(page)
+        if result is None:
             continue
 
-        csv_path = out_dir / f"page_{page_num:03d}.csv"
+        df, title_slug = result
+        name = f"page_{page_num:03d}_{title_slug}" if title_slug else f"page_{page_num:03d}"
+        csv_path = out_dir / f"{name}.csv"
         df.to_csv(csv_path, index=False, encoding="utf-8")
         total_tables += 1
+        print(f"  Page {page_num}: {name}")
 
         if page_num % 50 == 0:
             print(f"  Processed page {page_num}/{total_pages}, {total_tables} tables so far")
